@@ -1,14 +1,13 @@
-"""Template commentary: the right line for each situation, correct numbers, and never a broken sentence.
+"""Template commentary: the right joke for each situation, and the same rules as for the LLM's jokes.
 """
 
 import random
-import re
 
+import pytest
+
+from app.agent import DraftCommentary, DraftQuip, ToolResult
 from app.analysis import Moment, PlayerStats, awards
-from app.commentary import HEADLINES, LINES, build_commentary
-
-
-MAX_LENGTH = 140
+from app.commentary import HEADLINES, LINES, build_commentary, validate
 
 
 def stats(player_id: int, *, name: str | None = None, score: int = 0, rank: int = 1, moves: int = 10,
@@ -41,45 +40,40 @@ def test_robbed_player_gets_the_robbed_line():
     result = commentary_for(players)
 
     alice = quip(result, 2)
-    assert "Alice" in alice.text and "91.5%" in alice.text
-    assert "award:robbed" in alice.facts
-    assert "accuracy" in alice.facts
+    assert alice.text in LINES["robbed"] and alice.facts == ("award:robbed",)
     assert result.headline in {h.format(winner="Bob", robbed="Alice") for h in HEADLINES["robbed"]}
 
 
 def test_winner_who_was_also_most_accurate_gets_the_dominant_line():
     players = [stats(1, name="Bob", score=30, rank=1, accuracy=92.0), stats(2, score=4, rank=2, accuracy=70.0)]
     bob = quip(commentary_for(players), 1)
-    assert "30" in bob.text and "92%" in bob.text
+    assert bob.text in LINES["dominant"] and bob.facts == ("award:top_scorer",)
 
 
-def test_blunder_machine_line_uses_the_real_count():
+def test_blunder_machine_gets_the_blunder_line():
     players = [stats(1, score=30, rank=1, accuracy=90.0), stats(2, score=4, rank=2, blunders=3, accuracy=50.0)]
     line = quip(commentary_for(players), 2)
-    assert "3 blunders" in line.text or "3 times" in line.text
-    assert line.facts[0] == "blunders"
+    assert line.text in LINES["blunder_machine"] and line.facts == ("award:blunder_machine",)
 
 
 def test_player_without_an_award_gets_their_worst_move():
     players = [stats(1, score=30, rank=1, accuracy=90.0, blunders=0, think=4000),
                stats(2, name="Cara", score=4, rank=2, accuracy=70.0, think=6000, worst=worst_move(2))]
     line = quip(commentary_for(players), 2)
-    assert "g4" in line.text and "2" in line.text
-    assert line.facts == ("worst_move",)
+    assert line.text in LINES["worst_move"] and line.facts == ("stat:worst_move",)
 
 
 def test_rated_player_with_nothing_notable_gets_a_steady_line_not_the_unrated_one():
-    players = [stats(1, score=30, rank=1, think=3000), stats(2, name="Eve", score=4, rank=2, moves=40, blunders=1,
-                                                              accuracy=75.0, think=6000)]
-    players[1] = PlayerStats(**{**players[1].__dict__, "blunders": 1})
+    players = [stats(1, score=30, rank=1, think=3000, blunders=2),
+               stats(2, name="Eve", score=4, rank=2, moves=40, blunders=1, accuracy=75.0, think=6000)]
     line = quip(commentary_for(players), 2)
-    assert "even here" not in line.text and "mysterious" not in line.text
+    assert line.text in LINES["steady"]
 
 
 def test_player_with_too_few_moves_gets_the_unrated_line():
     players = [stats(1, score=30, rank=1), stats(2, name="Dan", score=0, rank=2, moves=1, accuracy=None, think=None)]
     line = quip(commentary_for(players), 2)
-    assert "1 move" in line.text and "1 moves" not in line.text
+    assert line.text in LINES["unrated"]
 
 
 def test_tie_at_the_top_headline_names_everyone():
@@ -106,13 +100,32 @@ def test_different_matches_get_different_wordings():
     assert len(texts) > 1
 
 
-# ---------- never a broken sentence ----------
+@pytest.mark.parametrize("situation, values", [
+    ("worst_move", {"worst": True}), ("clean", {}), ("unrated", {"accuracy": None, "think": None, "moves": 1})])
+def test_players_in_the_same_situation_get_different_lines(situation, values):
+    if values.pop("worst", False):
+        values["worst"] = worst_move(1)
+    players = [stats(i, **values) for i in range(1, 5)]
+    for match in range(30):
+        texts = [q.text for q in build_commentary(f"m-{match}", players, []).quips]
+        assert len(set(texts)) == 4 and set(texts) == set(LINES[situation])
 
-def numbers_in(text: str) -> set[str]:
-    return set(re.findall(r"\d+(?:\.\d+)?", text))
+
+# ---------- the same rules as the LLM ----------
+
+def tool_results(players: list[PlayerStats]) -> list[ToolResult]:
+    """What the MCP tools would return about these players, as far as angles need it."""
+    results = [ToolResult("get_overview", {}, {"awards": [
+        {"id": a.id, "player": f"P{a.player_id}", "reason": a.reason} for a in awards(players)]})]
+    for p in players:
+        pid = f"P{p.player_id}"
+        results.append(ToolResult("player_stats", {}, {"player": pid, "accuracy": p.accuracy, "moves": p.moves}))
+        results.append(ToolResult("key_moments", {}, {"player": pid, "moments": [
+            {"kind": "worst_move"}] if p.worst_move else []}))
+    return results
 
 
-def test_random_situations_never_produce_broken_or_unsupported_lines():
+def test_random_situations_always_pass_the_validator():
     rng = random.Random(1234)
     for case in range(500):
         n = rng.randint(2, 4)
@@ -121,44 +134,30 @@ def test_random_situations_never_produce_broken_or_unsupported_lines():
         players = []
         for i in range(n):
             rated = rng.random() > 0.2
-            pid = i + 1
             players.append(stats(
-                pid, score=scores[i], rank=ordered.index(scores[i]) + 1, moves=rng.randint(5, 60) if rated else rng.randint(0, 4),
+                i + 1, score=scores[i], rank=ordered.index(scores[i]) + 1,
+                moves=rng.randint(5, 60) if rated else rng.randint(1, 4),
                 accuracy=round(rng.uniform(30, 100), 1) if rated else None, blunders=rng.randint(0, 6),
                 bounty=rng.randint(0, 3), checkmates=rng.randint(0, 2), timeouts=rng.randint(0, 3),
                 think=rng.randint(800, 20000) if rated else None,
-                worst=worst_move(pid, best=rng.choice(["e4", None])) if rng.random() > 0.3 else None))
+                worst=worst_move(i + 1) if rng.random() > 0.3 else None))
 
         result = commentary_for(players, f"case-{case}")
-        assert len(result.quips) == n
-        for line in [result.headline, *(q.text for q in result.quips)]:
-            assert "{" not in line and "None" not in line, line
-            assert len(line) <= MAX_LENGTH, line
-            assert not re.search(r"\b1 (blunders|checkmates|moves|turns|bounty captures)\b", line), line
-
-        for q in result.quips:
-            player = next(p for p in players if p.player_id == q.player_id)
-            allowed = {str(v) for v in (player.score, player.rank, player.moves, player.blunders, player.checkmates,
-                                         player.bounty_captures, player.timeouts)}
-            if player.accuracy is not None:
-                allowed |= numbers_in(f"{player.accuracy:g}")
-            if player.median_think_ms is not None:
-                allowed.add(f"{player.median_think_ms / 1000:.1f}")
-            if player.worst_move:
-                allowed |= {str(player.worst_move.move_number)} | numbers_in(player.worst_move.san)
-                allowed |= numbers_in(player.worst_move.best_san or "")
-            allowed |= numbers_in(player.name)
-            assert numbers_in(q.text) <= allowed, (q.text, allowed)
+        answer = DraftCommentary(headline=result.headline, quips=[
+            DraftQuip(player=f"P{q.player_id}", angle=q.facts[0], text=q.text) for q in result.quips])
+        assert validate(answer, tool_results(players), {f"P{p.player_id}": f"P{p.player_id}" for p in players}) == []
 
 
-def test_every_wording_fits_on_a_results_card():
-    longest_name = "N" * 16  # nickname limit
-    for key, options in LINES.items():
+@pytest.mark.parametrize("text", [text for options in LINES.values() for text in options])
+def test_every_wording_follows_the_rules(text):
+    """Including the rare ones that random situations might miss."""
+    answer = DraftCommentary(headline="Fine.", quips=[DraftQuip(player="P1", angle="stat:moves", text=text)])
+    assert validate(answer, [ToolResult("player_stats", {}, {"player": "P1", "moves": 9})], {"P1": "Alice"}) == []
+
+
+def test_every_headline_fits_with_the_longest_names():
+    longest = "N" * 16   # nickname limit
+    for options in HEADLINES.values():
         for template in options:
-            filled = template.format(
-                name=longest_name, score=999, rank=4, accuracy_text="99.9%", blunders_count="99 blunders",
-                blunders_text="99 times", checkmates_count="99 checkmates", bounty_count="99 bounty captures",
-                timeouts_count="99 turns", timeouts_text="99 times", think_seconds="19.9", moves_count="999 moves",
-                worst_san="Qxf7+", worst_move_number=99, best_san="Nxe5+", accuracy=99.9, blunders=99,
-                checkmates=99, bounty_captures=99, timeouts=99, moves=999)
-            assert len(filled) <= MAX_LENGTH + 20, (key, filled)   # worst case with 16-char names twice
+            tied = f"{longest}, {longest}, {longest} and {longest}"
+            assert len(template.format(winner=longest, robbed=longest, tied=tied)) <= 120, template

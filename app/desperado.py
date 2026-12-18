@@ -1,15 +1,17 @@
-"""Talking to Desperado: request signatures (both directions) and sending reports back.
+"""Talking to Desperado: request signatures (both directions), match tokens, and sending reports back.
 
 signature = "sha256=" + hex(HMAC-SHA256(secret, f"{timestamp}.{raw_body}")). The raw bytes are signed,
 so always verify against the exact bytes received.
 """
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import time
+from dataclasses import dataclass
 
 import httpx
 
@@ -38,6 +40,47 @@ def verify(secret: str, timestamp_header: str | None, signature_header: str | No
         return False
     expected = sign(secret, timestamp, body)
     return hmac.compare_digest(expected, signature_header)  # constant time
+
+
+MATCH_TOKEN_SECONDS = 7 * 24 * 3600
+MAX_TOKEN_LENGTH = 500
+
+
+class InvalidToken(Exception):
+    """The match token can't be used. The message is safe to show to the client."""
+
+
+@dataclass(frozen=True)
+class MatchToken:
+    match_id: str
+    expires_at: int   # unix seconds
+
+
+def create_match_token(secret: str, match_id: str, expires_at: int) -> str:
+    """Read access to one match: base64url(matchId + "." + expiry) + "." + base64url(HMAC-SHA256 of that part)."""
+    payload = _base64url(f"{match_id}.{expires_at}".encode())
+    return f"{payload}.{_token_signature(secret, payload)}"
+
+
+def read_match_token(secret: str, token: str, now: float | None = None) -> MatchToken:
+    """Checks a token and returns what it grants. Nothing in it is decoded before the signature is verified."""
+    payload, _, signature = token.partition(".")
+    expected = _token_signature(secret, payload)
+    # Compared as bytes: compare_digest raises on non-ASCII text, and this is untrusted input.
+    if len(token) > MAX_TOKEN_LENGTH or not hmac.compare_digest(expected.encode(), signature.encode()):
+        raise InvalidToken("The token is invalid")
+    match_id, _, expires_at = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)).decode().rpartition(".")
+    if int(expires_at) <= (now if now is not None else time.time()):
+        raise InvalidToken("The token has expired")
+    return MatchToken(match_id, int(expires_at))
+
+
+def _token_signature(secret: str, payload: str) -> str:
+    return _base64url(hmac.new(secret.encode(), payload.encode(), hashlib.sha256).digest())
+
+
+def _base64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
 log = logging.getLogger(__name__)

@@ -48,6 +48,7 @@ def classify(win_drop: float) -> str | None:
 class Evaluation:
     win_white: float            # White's win chance, 0–100
     best_uci: str | None        # engine's preferred move; None in finished positions
+    pv: tuple[str, ...] = ()    # the line the engine expects, in UCI, starting with best_uci
 
 
 class Evaluator(Protocol):
@@ -58,9 +59,9 @@ class StockfishEvaluator:
     """Evaluates positions with Stockfish, caching by FEN: the position after one move is usually the
     position before the next, so each position is only analysed once."""
 
-    def __init__(self, engine: chess.engine.SimpleEngine, depth: int = 10):
+    def __init__(self, engine: chess.engine.SimpleEngine, depth: int = 10, max_seconds: float | None = None):
         self._engine = engine
-        self._limit = chess.engine.Limit(depth=depth)
+        self._limit = chess.engine.Limit(depth=depth, time=max_seconds)   # whichever is reached first
         self._cache: dict[str, Evaluation] = {}
 
     def evaluate(self, fen: str) -> Evaluation:
@@ -76,7 +77,7 @@ class StockfishEvaluator:
         info = self._engine.analyse(board, self._limit)
         cp_white = info["score"].white().score(mate_score=MATE_CP)
         pv = info.get("pv") or []
-        return Evaluation(win_percent(cp_white), pv[0].uci() if pv else None)
+        return Evaluation(win_percent(cp_white), pv[0].uci() if pv else None, tuple(m.uci() for m in pv))
 
 
 def terminal_evaluation(board: chess.Board) -> Evaluation | None:
@@ -100,6 +101,8 @@ class AnalysedMove:
     fen_before: str
     best_uci: str | None
     best_san: str | None
+    win_before: float           # the mover's win chance before and after the move, 0–100
+    win_after: float
     win_drop: float             # win-percentage points this move gave away (0 = as good as the engine's choice)
     accuracy: float
     label: str | None           # "inaccuracy" | "mistake" | "blunder" | None
@@ -132,6 +135,7 @@ def analyse_move(event: BoardEvent, board_id: int, game_number: int, evaluator: 
     return AnalysedMove(
         player_id=event.player_id, board_id=board_id, game_number=game_number, move_number=move_number,
         uci=event.uci, san=san, fen_before=event.fen_before, best_uci=before.best_uci, best_san=best_san,
+        win_before=round(win_before, 1), win_after=round(win_after, 1),
         win_drop=round(win_drop, 1), accuracy=round(move_accuracy(win_drop), 1), label=classify(win_drop),
         think_ms=event.think_ms, captured=event.captured, points=event.points, bounty=event.bounty,
         checkmate=event.checkmate,
@@ -223,6 +227,12 @@ def player_stats(match: MatchRecord, moves: list[AnalysedMove]) -> list[PlayerSt
             worst_move=_moment("worst_move", worst) if worst else None,
         ))
     return result
+
+
+def moments(stats: list[PlayerStats], moves: list[AnalysedMove]) -> list[Moment]:
+    """Each player's worst move (if any move was bad enough to label), then every checkmate."""
+    worst = [s.worst_move for s in stats if s.worst_move]
+    return worst + [_moment("checkmate", m) for m in moves if m.checkmate]
 
 
 def awards(stats: list[PlayerStats]) -> list[Award]:

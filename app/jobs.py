@@ -7,11 +7,12 @@ QUEUED -> RUNNING -> DONE, or back to QUEUED with a delay on failure, until FAIL
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -115,6 +116,12 @@ class JobStore:
         row = self._db.execute("SELECT report FROM jobs WHERE event_id = ?", (event_id,)).fetchone()
         return json.loads(row["report"]) if row and row["report"] else None
 
+    def get_match_payload(self, match_id: str) -> dict | None:
+        """The webhook payload a match arrived in, or None if it isn't stored (any more)."""
+        row = self._db.execute("SELECT payload FROM jobs WHERE match_id = ? ORDER BY created_at DESC LIMIT 1",
+                               (match_id,)).fetchone()
+        return json.loads(row["payload"]) if row else None
+
     def close(self) -> None:
         self._db.close()
 
@@ -141,7 +148,7 @@ def _to_job(row: sqlite3.Row) -> Job:
 
 log = logging.getLogger(__name__)
 
-ReportBuilder = Callable[[MatchRecord], dict]
+ReportBuilder = Callable[[MatchRecord], dict | Awaitable[dict]]
 
 
 class Worker:
@@ -182,8 +189,11 @@ class Worker:
         # 1. Build the report. Analysis errors are retried a few times, then reported as FAILED.
         try:
             match = WebhookPayload.model_validate(job.payload).match
-            # Analysis is CPU-bound (Stockfish, later): run it off the event loop so the API stays responsive.
+            # A plain builder is CPU-bound: run it off the event loop so the API stays responsive. An async one
+            # (with LLM commentary) returns a coroutine here, and puts its own analysis in a thread.
             report = await asyncio.to_thread(self._build, match)
+            if inspect.isawaitable(report):
+                report = await report
         except Exception as e:
             error = f"{type(e).__name__}: {e}"
             if job.attempts < self._max_attempts:

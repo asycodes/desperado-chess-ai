@@ -51,6 +51,6 @@ def test_every_player_gets_one_comment_and_a_headline(report):
 
 
 def test_report_shape(report):
-    assert report["version"] == 3
+    assert report["version"] == 4
     assert [s["name"] for s in report["standings"]] == ["Bob", "Alice"]
     assert report["meta"]["movesAnalysed"] == 9

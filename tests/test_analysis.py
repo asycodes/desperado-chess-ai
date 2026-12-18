@@ -4,9 +4,10 @@
 from dataclasses import replace
 
 import chess
+import chess.engine
 import pytest
 
-from app.analysis import BLUNDER_DROP, Evaluation, analyse_move, classify, move_accuracy, terminal_evaluation, win_percent, PlayerStats, awards
+from app.analysis import BLUNDER_DROP, Evaluation, StockfishEvaluator, analyse_move, classify, move_accuracy, terminal_evaluation, win_percent, PlayerStats, awards
 from app.models import BoardEvent, EventType
 
 
@@ -58,6 +59,15 @@ def test_classification_thresholds(drop, label):
 def test_checkmated_position_is_decided_by_the_rules():
     mated = chess.Board("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3")  # Fool's mate
     assert terminal_evaluation(mated) == Evaluation(0.0, None)  # White is mated
+
+
+def test_stockfish_evaluation_keeps_the_expected_line():
+    class FakeEngine:
+        def analyse(self, board, limit):
+            return {"score": chess.engine.PovScore(chess.engine.Cp(0), chess.WHITE),
+                    "pv": [chess.Move.from_uci("e2e4"), chess.Move.from_uci("e7e5")]}
+
+    assert StockfishEvaluator(FakeEngine()).evaluate(START) == Evaluation(50.0, "e2e4", ("e2e4", "e7e5"))
 
 
 # ---------- one move ----------
